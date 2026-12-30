@@ -1,0 +1,154 @@
+"""YR bridge: YouTube formats + muxed downloads, served from a host YouTube allows."""
+import json
+import os
+import re
+import subprocess
+import threading
+import urllib.parse
+import urllib.request
+import zlib
+
+INV = os.environ.get('INV_HOST', 'yt.chocolatemoo53.com')
+KEY = os.environ.get('BRIDGE_KEY', '')
+FF = '/tmp/ffmpeg'
+UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
+HEIGHTS = [360, 480, 720, 1080]
+_lock = threading.Lock()
+
+
+def ensure_ffmpeg():
+    with _lock:
+        if os.path.exists(FF) and os.path.getsize(FF) > 1000000:
+            return FF
+        url = ('https://github.com/eugeneware/ffmpeg-static/releases/latest/download/'
+               'ffmpeg-linux-x64.gz')
+        req = urllib.request.Request(url, headers={'User-Agent': UA})
+        data = urllib.request.urlopen(req, timeout=240).read()
+        with open(FF, 'wb') as f:
+            f.write(zlib.decompress(data))
+        os.chmod(FF, 0o755)
+        return FF
+
+
+def num(v):
+    s = re.sub(r'[^0-9]', '', str(v or ''))
+    return int(s) if s else 0
+
+
+def yt_extract(vid):
+    import yt_dlp
+    opts = {
+        'quiet': True, 'no_warnings': True, 'skip_download': True,
+        'noplaylist': True, 'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info('https://www.youtube.com/watch?v=' + vid, download=False)
+
+
+def yt_formats(info):
+    adaptive = info.get('formats') or []
+    audios = [f for f in adaptive
+              if f.get('acodec') not in (None, 'none') and f.get('vcodec') in (None, 'none')]
+    audios.sort(key=lambda f: -num(f.get('abr') or f.get('tbr') or 0))
+    audio = audios[0] if audios else None
+    asize = num(audio.get('filesize') or audio.get('filesize_approx')) if audio else 0
+    best = {}
+    for f in adaptive:
+        if f.get('vcodec') in (None, 'none'):
+            continue
+        h = int(f.get('height') or 0)
+        if h not in HEIGHTS:
+            continue
+        size = num(f.get('filesize') or f.get('filesize_approx'))
+        cur = best.get(h)
+        if not cur or size > cur['size']:
+            best[h] = {
+                'height': h,
+                'video': f.get('url') or '',
+                'audio': (audio.get('url') if audio else None),
+                'size': size + asize,
+                'ext': f.get('ext') or 'mp4',
+            }
+    out = [v for v in best.values() if v['video']]
+    out.sort(key=lambda x: x['height'])
+    return out
+
+
+def probe(url):
+    req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': '*/*'})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            chunk = r.read(2048)
+            return {'status': r.status, 'bytes': len(chunk),
+                    'head': chunk[:80].decode('utf-8', 'ignore')}
+    except Exception as e:
+        return {'error': type(e).__name__ + ': ' + str(e)[:160]}
+
+
+def json_response(start_response, status, obj):
+    body = json.dumps(obj, ensure_ascii=False).encode()
+    start_response(status, [('Content-Type', 'application/json; charset=utf-8'),
+                            ('Content-Length', str(len(body)))])
+    return [body]
+
+
+def app(environ, start_response):
+    path = environ.get('PATH_INFO', '/')
+    q = urllib.parse.parse_qs(environ.get('QUERY_STRING', ''))
+    if path == '/health':
+        return json_response(start_response, '200 OK', {'ok': True})
+    if path == '/probe':
+        target = (q.get('u') or [''])[0]
+        if not target.startswith('https://'):
+            return json_response(start_response, '400 Bad Request', {'error': 'bad_url'})
+        return json_response(start_response, '200 OK', probe(target))
+    if KEY and environ.get('HTTP_X_BRIDGE_KEY') != KEY:
+        return json_response(start_response, '403 Forbidden', {'error': 'forbidden'})
+    vid = (q.get('v') or [''])[0]
+    if not re.match(r'^[A-Za-z0-9_-]{6,20}$', vid):
+        return json_response(start_response, '400 Bad Request', {'error': 'bad_id'})
+    try:
+        info = yt_extract(vid)
+    except Exception as e:
+        return json_response(start_response, '502 Bad Gateway', {'error': str(e)[:200]})
+    formats = yt_formats(info)
+    if path == '/formats':
+        return json_response(start_response, '200 OK', {
+            'ok': True, 'id': vid, 'title': info.get('title') or '',
+            'duration': num(info.get('duration')), 'formats': formats,
+        })
+    if path == '/download':
+        want = num((q.get('h') or ['0'])[0])
+        pick = next((f for f in formats if f['height'] == want), None)
+        if not pick:
+            return json_response(start_response, '404 Not Found', {'error': 'no_quality'})
+        try:
+            ff = ensure_ffmpeg()
+        except Exception as e:
+            return json_response(start_response, '502 Bad Gateway',
+                                 {'error': 'ffmpeg ' + str(e)[:120]})
+        args = [ff, '-hide_banner', '-loglevel', 'error', '-user_agent', UA, '-i', pick['video']]
+        if pick['audio']:
+            args += ['-user_agent', UA, '-i', pick['audio'], '-c', 'copy',
+                     '-map', '0:v:0', '-map', '1:a:0']
+        else:
+            args += ['-c', 'copy']
+        args += ['-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1']
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        start_response('200 OK', [('Content-Type', 'video/mp4')])
+
+        def gen():
+            try:
+                while True:
+                    chunk = p.stdout.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        return gen()
+    return json_response(start_response, 404 and '404 Not Found', {'error': 'not_found'})
