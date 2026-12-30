@@ -30,8 +30,8 @@ def ensure_ffmpeg():
         return FF
 
 
-def fetch_info(vid):
-    url = 'https://%s/api/v1/videos/%s?local=true' % (INV, urllib.parse.quote(vid))
+def fetch_info(vid, host=None):
+    url = 'https://%s/api/v1/videos/%s?local=true' % (host or INV, urllib.parse.quote(vid))
     req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': 'application/json'})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read())
@@ -93,7 +93,7 @@ def app(environ, start_response):
     if not re.match(r'^[A-Za-z0-9_-]{6,20}$', vid):
         return json_response(start_response, '400 Bad Request', {'error': 'bad_id'})
     try:
-        info = fetch_info(vid)
+        info = fetch_info(vid, (q.get('inv') or [None])[0])
     except Exception as e:
         return json_response(start_response, '502 Bad Gateway', {'error': str(e)[:160]})
     formats = build_formats(info)
