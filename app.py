@@ -25,7 +25,7 @@ DENO_DIR = '/tmp/deno'
 _deno_lock = threading.Lock()
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
-HEIGHTS = [360, 480, 720]
+HEIGHTS = [360, 480, 720, 1080]
 # سقف الجودة: 1080p بيطلع ملف ٨٤ ميجا واللزق بتاعه بيوصل ذاكرة النسخة
 # المجانية للسقف فالسيرفر بيعيد التشغيل. 720p بيطلع ٣٠ ميجا وبيخلص بأمان.
 MAX_HEIGHT = 720
@@ -295,7 +295,7 @@ def json_response(start_response, status, obj):
     return [body]
 
 
-BUILD = 'v11-no-lock'
+BUILD = 'v12-1080-client'
 
 
 def run(cmd, timeout=120):
@@ -481,6 +481,10 @@ def app(environ, start_response):
         return json_response(start_response, '200 OK', payload)
     if path == '/download':
         want = num((q.get('h') or ['0'])[0])
+        # ١٠٨٠p مسموح للمتصفح (اللي بيلزق بنفسه) بس مش للّزق على السيرفر:
+        # الملف ٨٤ ميجا واللزق بتاعه بيوقّع النسخة المجانية.
+        if want > 720:
+            return json_response(start_response, '404 Not Found', {'error': 'no_quality', 'reason': 'too_big_to_mux'})
         pick = next((f for f in formats if f['height'] == want), None)
         if not pick:
             return json_response(start_response, '404 Not Found', {'error': 'no_quality'})
