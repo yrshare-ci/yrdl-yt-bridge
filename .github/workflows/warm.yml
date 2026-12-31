@@ -2,7 +2,7 @@ name: keep-warm
 
 on:
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 jobs:
@@ -11,5 +11,7 @@ jobs:
     steps:
       - name: ping the bridge so the free instance does not spin down
         run: |
-          curl -sS -m 120 https://yrdl-yt-bridge.onrender.com/warm
-          echo
+          for i in $(seq 1 10); do
+            curl -sS -m 120 -o /dev/null https://yrdl-yt-bridge.onrender.com/warm || true
+            sleep 25
+          done
