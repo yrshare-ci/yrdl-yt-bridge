@@ -210,7 +210,7 @@ def json_response(start_response, status, obj):
     return [body]
 
 
-BUILD = 'v4-shared-cache'
+BUILD = 'v5-retry-warm'
 
 
 def run(cmd, timeout=120):
@@ -254,6 +254,20 @@ def fetch_to(url, path, chunk=10 << 20, timeout=90):
             if status == 200 or got < chunk:
                 break
     return {'bytes': n, 'ms': int((time.time() - t0) * 1000)}
+
+
+def warm():
+    """Keep-warm target: also makes sure the binaries are already in place."""
+    out = {'ok': True, 'build': BUILD}
+    try:
+        out['ff'] = os.path.getsize(ensure_ffmpeg())
+    except Exception as e:
+        out['ff_error'] = type(e).__name__ + ': ' + str(e)[:150]
+    try:
+        out['deno'] = os.path.getsize(ensure_deno())
+    except Exception as e:
+        out['deno_error'] = type(e).__name__ + ': ' + str(e)[:150]
+    return out
 
 
 def diag(vid=''):
@@ -312,6 +326,8 @@ def app(environ, start_response):
     q = urllib.parse.parse_qs(environ.get('QUERY_STRING', ''))
     if path == '/health':
         return json_response(start_response, '200 OK', {'ok': True, 'build': BUILD})
+    if path == '/warm':
+        return json_response(start_response, '200 OK', warm())
     if path == '/probe':
         target = (q.get('u') or [''])[0]
         if not target.startswith('https://'):
@@ -328,13 +344,20 @@ def app(environ, start_response):
     client = (q.get('c') or [''])[0]
     payload = cache_get(vid, client)
     if payload is None:
-        try:
-            info = yt_extract(vid, client)
-        except Exception as e:
-            return json_response(start_response, '502 Bad Gateway', {'error': str(e)[:200]})
-        payload = {'ok': True, 'id': vid, 'title': info.get('title') or '',
-                   'duration': num(info.get('duration')), 'formats': yt_formats(info)}
-        cache_put(vid, client, payload)
+        last = ''
+        for cl in [client] + [c for c in ('tv', 'android_vr', 'mweb') if c != client]:
+            try:
+                info = yt_extract(vid, cl)
+            except Exception as e:
+                last = str(e)[:200]
+                time.sleep(2)
+                continue
+            payload = {'ok': True, 'id': vid, 'title': info.get('title') or '',
+                       'duration': num(info.get('duration')), 'formats': yt_formats(info)}
+            cache_put(vid, client, payload)
+            break
+        if payload is None:
+            return json_response(start_response, '502 Bad Gateway', {'error': last})
     formats = payload['formats']
     if path == '/formats':
         return json_response(start_response, '200 OK', payload)
