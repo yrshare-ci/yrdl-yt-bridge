@@ -210,7 +210,7 @@ def json_response(start_response, status, obj):
     return [body]
 
 
-BUILD = 'v5-retry-warm'
+BUILD = 'v6-verbose-diag'
 
 
 def run(cmd, timeout=120):
@@ -254,6 +254,26 @@ def fetch_to(url, path, chunk=10 << 20, timeout=90):
             if status == 200 or got < chunk:
                 break
     return {'bytes': n, 'ms': int((time.time() - t0) * 1000)}
+
+
+def yt_verbose(vid, client='', mode=''):
+    ensure_deno()
+    env = dict(os.environ)
+    env['PATH'] = DENO_DIR + ':' + env.get('PATH', '')
+    env['DENO_DIR'] = '/tmp/deno-cache'
+    ver = subprocess.run([sys.executable, '-m', 'yt_dlp', '--version'],
+                         capture_output=True, text=True, timeout=60).stdout.strip()
+    cmd = [sys.executable, '-m', 'yt_dlp', '-v', '-J', '--no-warnings', '--no-playlist',
+           '--js-runtimes', 'deno', '--remote-components', 'ejs:github']
+    if client:
+        cmd += ['--extractor-args', 'youtube:player_client=' + client]
+    if mode:
+        cmd += ['--extractor-args', 'youtube:' + mode]
+    cmd.append('https://www.youtube.com/watch?v=' + vid)
+    t0 = time.time()
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=240, env=env)
+    return {'yt_dlp': ver, 'rc': p.returncode, 'ms': int((time.time() - t0) * 1000),
+            'err_tail': (p.stderr or '')[-2500:]}
 
 
 def warm():
@@ -335,6 +355,16 @@ def app(environ, start_response):
         return json_response(start_response, '200 OK', probe(target))
     if KEY and environ.get('HTTP_X_BRIDGE_KEY') != KEY:
         return json_response(start_response, '403 Forbidden', {'error': 'forbidden'})
+    if path == '/diag2':
+        v2 = (q.get('v') or [''])[0]
+        if not re.match(r'^[A-Za-z0-9_-]{6,20}$', v2):
+            return json_response(start_response, '400 Bad Request', {'error': 'bad_id'})
+        try:
+            return json_response(start_response, '200 OK',
+                                 yt_verbose(v2, (q.get('c') or [''])[0], (q.get('m') or [''])[0]))
+        except Exception as e:
+            return json_response(start_response, '502 Bad Gateway',
+                                 {'error': type(e).__name__ + ': ' + str(e)[:200]})
     if path == '/diag':
         return json_response(start_response, '200 OK',
                              diag((q.get('v') or [''])[0] if re.match(r'^[A-Za-z0-9_-]{6,20}$', (q.get('v') or [''])[0]) else ''))
