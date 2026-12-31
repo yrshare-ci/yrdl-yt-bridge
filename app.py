@@ -9,7 +9,9 @@ import time
 import threading
 import urllib.parse
 import urllib.request
+import shutil
 import tarfile
+import tempfile
 import zipfile
 import zlib
 
@@ -175,11 +177,91 @@ def json_response(start_response, status, obj):
     return [body]
 
 
+BUILD = 'v2-local-fetch'
+
+
+def run(cmd, timeout=120):
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        return {'rc': p.returncode, 'ms': int((time.time() - t0) * 1000),
+                'out': (p.stdout or b'')[:160].decode('utf-8', 'ignore'),
+                'err': (p.stderr or b'')[-260:].decode('utf-8', 'ignore')}
+    except Exception as e:
+        return {'exc': type(e).__name__ + ': ' + str(e)[:140]}
+
+
+def fetch_to(url, path, timeout=240):
+    """Pull the media bytes ourselves so ffmpeg never touches the network."""
+    req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': '*/*'})
+    n = 0
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(path, 'wb') as f:
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            f.write(chunk)
+            n += len(chunk)
+    return {'bytes': n, 'ms': int((time.time() - t0) * 1000)}
+
+
+def diag(vid=''):
+    d = {'build': BUILD, 'cpus': os.cpu_count()}
+    try:
+        with open('/proc/meminfo') as f:
+            d['mem'] = f.readline().strip()
+    except Exception:
+        d['mem'] = '?'
+    try:
+        ff = ensure_ffmpeg()
+    except Exception as e:
+        d['ffmpeg'] = 'ensure failed: ' + str(e)[:200]
+        return d
+    d['ff'] = ff
+    d['ff_size'] = os.path.getsize(ff)
+    d['version'] = run([ff, '-version'])
+    d['enc'] = run([ff, '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi',
+                    '-i', 'testsrc=d=1:s=320x240', '-c:v', 'libx264', '-t', '1', '/tmp/d_a.mp4'])
+    d['enc_size'] = os.path.getsize('/tmp/d_a.mp4') if os.path.exists('/tmp/d_a.mp4') else -1
+    d['aud'] = run([ff, '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi',
+                    '-i', 'sine=d=2', '-c:a', 'aac', '/tmp/d_b.m4a'])
+    d['mux_local'] = run([ff, '-hide_banner', '-loglevel', 'error', '-y', '-i', '/tmp/d_a.mp4',
+                          '-i', '/tmp/d_b.m4a', '-c', 'copy', '-t', '1', '/tmp/d_m.mp4'])
+    d['mux_local_size'] = os.path.getsize('/tmp/d_m.mp4') if os.path.exists('/tmp/d_m.mp4') else -1
+    try:
+        p = subprocess.Popen([ff, '-hide_banner', '-loglevel', 'error', '-i', '/tmp/d_a.mp4',
+                              '-i', '/tmp/d_b.m4a', '-c', 'copy', '-movflags',
+                              'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        first = p.stdout.read(65536)
+        d['mux_pipe'] = {'bytes': len(first)}
+        try:
+            p.kill()
+        except Exception:
+            pass
+    except Exception as e:
+        d['mux_pipe'] = {'exc': type(e).__name__ + ': ' + str(e)[:120]}
+    if vid:
+        try:
+            info = yt_extract(vid)
+            fm = yt_formats(info)
+            pick = next((f for f in fm if f['height'] == 720), (fm[0] if fm else None))
+            if pick:
+                d['remote'] = run([ff, '-hide_banner', '-loglevel', 'error', '-y',
+                                   '-user_agent', UA, '-i', pick['video'], '-t', '1',
+                                   '-c', 'copy', '-f', 'mp4', '/tmp/d_r.mp4'], timeout=120)
+                d['remote_size'] = os.path.getsize('/tmp/d_r.mp4') if os.path.exists('/tmp/d_r.mp4') else -1
+        except Exception as e:
+            d['remote_exc'] = type(e).__name__ + ': ' + str(e)[:180]
+    return d
+
+
 def app(environ, start_response):
     path = environ.get('PATH_INFO', '/')
     q = urllib.parse.parse_qs(environ.get('QUERY_STRING', ''))
     if path == '/health':
-        return json_response(start_response, '200 OK', {'ok': True})
+        return json_response(start_response, '200 OK', {'ok': True, 'build': BUILD})
     if path == '/probe':
         target = (q.get('u') or [''])[0]
         if not target.startswith('https://'):
@@ -187,6 +269,9 @@ def app(environ, start_response):
         return json_response(start_response, '200 OK', probe(target))
     if KEY and environ.get('HTTP_X_BRIDGE_KEY') != KEY:
         return json_response(start_response, '403 Forbidden', {'error': 'forbidden'})
+    if path == '/diag':
+        return json_response(start_response, '200 OK',
+                             diag((q.get('v') or [''])[0] if re.match(r'^[A-Za-z0-9_-]{6,20}$', (q.get('v') or [''])[0]) else ''))
     vid = (q.get('v') or [''])[0]
     if not re.match(r'^[A-Za-z0-9_-]{6,20}$', vid):
         return json_response(start_response, '400 Bad Request', {'error': 'bad_id'})
@@ -209,43 +294,56 @@ def app(environ, start_response):
             ff = ensure_ffmpeg()
         except Exception as e:
             return json_response(start_response, '502 Bad Gateway',
-                                 {'error': 'ffmpeg ' + str(e)[:120]})
-        args = [ff, '-hide_banner', '-loglevel', 'error', '-user_agent', UA, '-i', pick['video']]
+                                 {'error': 'ffmpeg ' + str(e)[:140]})
+        tmp = tempfile.mkdtemp(dir='/tmp')
+        vpath = os.path.join(tmp, 'v')
+        apath = os.path.join(tmp, 'a')
+        out = os.path.join(tmp, 'out.mp4')
+        steps = {}
+        try:
+            steps['video'] = fetch_to(pick['video'], vpath)
+            if pick['audio']:
+                steps['audio'] = fetch_to(pick['audio'], apath)
+        except Exception as e:
+            shutil.rmtree(tmp, ignore_errors=True)
+            return json_response(start_response, '502 Bad Gateway',
+                                 {'error': 'fetch ' + type(e).__name__ + ': ' + str(e)[:140],
+                                  'steps': steps})
+        args = [ff, '-hide_banner', '-loglevel', 'error', '-y', '-i', vpath]
         if pick['audio']:
-            args += ['-user_agent', UA, '-i', pick['audio'], '-c', 'copy',
-                     '-map', '0:v:0', '-map', '1:a:0']
+            args += ['-i', apath, '-c', 'copy', '-map', '0:v:0', '-map', '1:a:0']
         else:
             args += ['-c', 'copy']
-        args += ['-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1']
-        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-        first = p.stdout.read(65536)
-        if not first:
-            try:
-                err = (p.stderr.read() or b'')[:400].decode('utf-8', 'ignore')
-            except Exception:
-                err = ''
-            try:
-                p.kill()
-            except Exception:
-                pass
+        args += ['-movflags', '+faststart', '-f', 'mp4', out]
+        t0 = time.time()
+        try:
+            p = subprocess.run(args, capture_output=True, timeout=280)
+            steps['mux'] = {'rc': p.returncode, 'ms': int((time.time() - t0) * 1000),
+                            'err': (p.stderr or b'')[-260:].decode('utf-8', 'ignore')}
+        except Exception as e:
+            steps['mux'] = {'exc': type(e).__name__ + ': ' + str(e)[:140]}
+        size = os.path.getsize(out) if os.path.exists(out) else -1
+        if size < 100000:
+            steps['out_size'] = size
+            steps['ff_size'] = os.path.getsize(ff) if os.path.exists(ff) else -1
+            steps['build'] = BUILD
+            shutil.rmtree(tmp, ignore_errors=True)
             return json_response(start_response, '502 Bad Gateway',
-                                 {'error': 'ffmpeg: ' + (err or 'no output'),
-                                  'rc': p.returncode, 'ff': ff, 'ff_size': os.path.getsize(ff) if os.path.exists(ff) else -1,
-                                  'xok': os.access(ff, os.X_OK)})
-        start_response('200 OK', [('Content-Type', 'video/mp4')])
+                                 {'error': 'mux failed', 'steps': steps})
 
         def gen():
             try:
-                yield first
-                while True:
-                    chunk = p.stdout.read(65536)
-                    if not chunk:
-                        break
-                    yield chunk
+                with open(out, 'rb') as f:
+                    while True:
+                        chunk = f.read(262144)
+                        if not chunk:
+                            break
+                        yield chunk
             finally:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
+                shutil.rmtree(tmp, ignore_errors=True)
+        start_response('200 OK', [('Content-Type', 'video/mp4'),
+                                  ('Content-Length', str(size)),
+                                  ('X-Bridge-Build', BUILD),
+                                  ('X-Bridge-Steps', json.dumps(steps)[:900])])
         return gen()
     return json_response(start_response, 404 and '404 Not Found', {'error': 'not_found'})
