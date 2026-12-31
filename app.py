@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 import shutil
@@ -177,7 +178,7 @@ def json_response(start_response, status, obj):
     return [body]
 
 
-BUILD = 'v2-local-fetch'
+BUILD = 'v3-range-fetch'
 
 
 def run(cmd, timeout=120):
@@ -191,18 +192,35 @@ def run(cmd, timeout=120):
         return {'exc': type(e).__name__ + ': ' + str(e)[:140]}
 
 
-def fetch_to(url, path, timeout=240):
-    """Pull the media bytes ourselves so ffmpeg never touches the network."""
-    req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': '*/*'})
+def fetch_to(url, path, chunk=10 << 20, timeout=90):
+    """Pull the media bytes ourselves so ffmpeg never touches the network.
+    YouTube throttles plain GETs to ~0.25 MB/s, so we range-request in chunks
+    (the same trick as yt-dlp's --http-chunk-size)."""
     n = 0
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=timeout) as r, open(path, 'wb') as f:
+    with open(path, 'wb') as f:
         while True:
-            chunk = r.read(1 << 20)
-            if not chunk:
+            req = urllib.request.Request(
+                url, headers={'User-Agent': UA, 'Accept': '*/*',
+                              'Range': 'bytes=%d-%d' % (n, n + chunk - 1)})
+            try:
+                r = urllib.request.urlopen(req, timeout=timeout)
+            except urllib.error.HTTPError as e:
+                if e.code == 416:
+                    break
+                raise
+            with r:
+                status = getattr(r, 'status', 200)
+                got = 0
+                while True:
+                    c = r.read(1 << 20)
+                    if not c:
+                        break
+                    f.write(c)
+                    n += len(c)
+                    got += len(c)
+            if status == 200 or got < chunk:
                 break
-            f.write(chunk)
-            n += len(chunk)
     return {'bytes': n, 'ms': int((time.time() - t0) * 1000)}
 
 
