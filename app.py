@@ -245,10 +245,35 @@ def yt_formats(info):
                 'video': f.get('url') or '',
                 'audio': (audio.get('url') if audio else None),
                 'size': size + asize,
+                'vsize': size,
+                'asize': asize,
+                'vc': f.get('vcodec') or '',
+                'ac': (audio.get('acodec') if audio else '') or '',
+                'dur': float(info.get('duration') or 0),
                 'ext': f.get('ext') or 'mp4',
             }
     out = [v for v in best.values() if v['video']]
     out.sort(key=lambda x: x['height'])
+    # الملف الواحد اللي فيه صوت وصورة (٣٦٠p عند يوتيوب). بنستخدمه كخطة بديلة
+    # لو المتصفح مش عارف يلزق المسارين، أو لو الصوت والصورة اختلفوا.
+    prog = [f for f in adaptive
+            if f.get('acodec') not in (None, 'none') and f.get('vcodec') not in (None, 'none')]
+    prog.sort(key=lambda f: int(f.get('height') or 0))
+    if prog:
+        p0 = prog[-1]
+        out.append({
+            'height': int(p0.get('height') or 0),
+            'video': p0.get('url') or '',
+            'audio': None,
+            'size': num(p0.get('filesize') or p0.get('filesize_approx')),
+            'vsize': num(p0.get('filesize') or p0.get('filesize_approx')),
+            'asize': 0,
+            'vc': p0.get('vcodec') or '',
+            'ac': p0.get('acodec') or '',
+            'dur': float(info.get('duration') or 0),
+            'prog': True,
+            'ext': p0.get('ext') or 'mp4',
+        })
     return out
 
 
@@ -270,7 +295,7 @@ def json_response(start_response, status, obj):
     return [body]
 
 
-BUILD = 'v9-mem-safe'
+BUILD = 'v10-direct-urls'
 
 
 def run(cmd, timeout=120):
