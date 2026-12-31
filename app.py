@@ -210,7 +210,7 @@ def json_response(start_response, status, obj):
     return [body]
 
 
-BUILD = 'v6-verbose-diag'
+BUILD = 'v7-range-reason'
 
 
 def run(cmd, timeout=120):
@@ -387,7 +387,10 @@ def app(environ, start_response):
             cache_put(vid, client, payload)
             break
         if payload is None:
-            return json_response(start_response, '502 Bad Gateway', {'error': last})
+            low = (last or '').lower()
+            reason = 'bot_check' if ('sign in to confirm' in low or 'cookies for the authentication' in low
+                                     or 'login_required' in low or 'not a bot' in low) else 'extract_failed'
+            return json_response(start_response, '502 Bad Gateway', {'error': last, 'reason': reason})
     formats = payload['formats']
     if path == '/formats':
         return json_response(start_response, '200 OK', payload)
@@ -437,19 +440,44 @@ def app(environ, start_response):
             return json_response(start_response, '502 Bad Gateway',
                                  {'error': 'mux failed', 'steps': steps})
 
+        rng = environ.get('HTTP_RANGE') or ''
+        start, end, status = 0, size - 1, '200 OK'
+        if rng.startswith('bytes='):
+            try:
+                a, _, b = rng.split('=', 1)[1].partition('-')
+                if a.strip():
+                    start = int(a)
+                    end = int(b) if b.strip() else size - 1
+                elif b.strip():
+                    start = max(0, size - int(b))
+                    end = size - 1
+                start = max(0, min(start, size - 1))
+                end = max(start, min(end, size - 1))
+                status = '206 Partial Content'
+            except Exception:
+                start, end, status = 0, size - 1, '200 OK'
+        length = end - start + 1
+        headers = [('Content-Type', 'video/mp4'),
+                   ('Content-Length', str(length)),
+                   ('Accept-Ranges', 'bytes'),
+                   ('X-Bridge-Build', BUILD),
+                   ('X-Bridge-Steps', json.dumps(steps)[:900])]
+        if status.startswith('206'):
+            headers.append(('Content-Range', 'bytes %d-%d/%d' % (start, end, size)))
+
         def gen():
             try:
                 with open(out, 'rb') as f:
-                    while True:
-                        chunk = f.read(262144)
+                    f.seek(start)
+                    left = length
+                    while left > 0:
+                        chunk = f.read(min(262144, left))
                         if not chunk:
                             break
+                        left -= len(chunk)
                         yield chunk
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
-        start_response('200 OK', [('Content-Type', 'video/mp4'),
-                                  ('Content-Length', str(size)),
-                                  ('X-Bridge-Build', BUILD),
-                                  ('X-Bridge-Steps', json.dumps(steps)[:900])])
+        start_response(status, headers)
         return gen()
     return json_response(start_response, 404 and '404 Not Found', {'error': 'not_found'})
