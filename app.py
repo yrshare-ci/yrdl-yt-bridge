@@ -105,6 +105,38 @@ def num(v):
 
 CACHE = {}
 CACHE_TTL = 8 * 60
+CACHE_DIR = '/tmp/ycache'
+
+
+def _ckey(vid, client=''):
+    return re.sub(r'[^A-Za-z0-9_-]', '_', vid + '|' + client)
+
+
+def cache_get(vid, client=''):
+    key = vid + '|' + client
+    hit = CACHE.get(key)
+    if hit and time.time() - hit[0] < CACHE_TTL:
+        return hit[1]
+    try:
+        path = os.path.join(CACHE_DIR, _ckey(vid, client) + '.json')
+        if os.path.exists(path) and time.time() - os.path.getmtime(path) < CACHE_TTL:
+            with open(path) as f:
+                obj = json.load(f)
+            CACHE[key] = (time.time(), obj)
+            return obj
+    except Exception:
+        pass
+    return None
+
+
+def cache_put(vid, client, obj):
+    CACHE[vid + '|' + client] = (time.time(), obj)
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(os.path.join(CACHE_DIR, _ckey(vid, client) + '.json'), 'w') as f:
+            json.dump(obj, f)
+    except Exception:
+        pass
 
 
 def yt_extract(vid, client=''):
@@ -178,7 +210,7 @@ def json_response(start_response, status, obj):
     return [body]
 
 
-BUILD = 'v3-range-fetch'
+BUILD = 'v4-shared-cache'
 
 
 def run(cmd, timeout=120):
@@ -293,16 +325,19 @@ def app(environ, start_response):
     vid = (q.get('v') or [''])[0]
     if not re.match(r'^[A-Za-z0-9_-]{6,20}$', vid):
         return json_response(start_response, '400 Bad Request', {'error': 'bad_id'})
-    try:
-        info = yt_extract(vid, (q.get('c') or [''])[0])
-    except Exception as e:
-        return json_response(start_response, '502 Bad Gateway', {'error': str(e)[:200]})
-    formats = yt_formats(info)
+    client = (q.get('c') or [''])[0]
+    payload = cache_get(vid, client)
+    if payload is None:
+        try:
+            info = yt_extract(vid, client)
+        except Exception as e:
+            return json_response(start_response, '502 Bad Gateway', {'error': str(e)[:200]})
+        payload = {'ok': True, 'id': vid, 'title': info.get('title') or '',
+                   'duration': num(info.get('duration')), 'formats': yt_formats(info)}
+        cache_put(vid, client, payload)
+    formats = payload['formats']
     if path == '/formats':
-        return json_response(start_response, '200 OK', {
-            'ok': True, 'id': vid, 'title': info.get('title') or '',
-            'duration': num(info.get('duration')), 'formats': formats,
-        })
+        return json_response(start_response, '200 OK', payload)
     if path == '/download':
         want = num((q.get('h') or ['0'])[0])
         pick = next((f for f in formats if f['height'] == want), None)
