@@ -295,7 +295,7 @@ def json_response(start_response, status, obj):
     return [body]
 
 
-BUILD = 'v10-direct-urls'
+BUILD = 'v11-no-lock'
 
 
 def run(cmd, timeout=120):
@@ -492,60 +492,58 @@ def app(environ, start_response):
             size = os.path.getsize(cached)
             steps['cache'] = 'hit'
         else:
-            # واحد بس بيلزق في نفس الوقت: اتنين مع بعض = ضعف الذاكرة = إعادة تشغيل.
-            with MUX_LOCK:
-              try:
-                ff = ensure_ffmpeg()
-              except Exception as e:
+            try:
+              ff = ensure_ffmpeg()
+            except Exception as e:
+              return json_response(start_response, '502 Bad Gateway',
+                                   {'error': 'ffmpeg ' + str(e)[:140]})
+            tmp = tempfile.mkdtemp(dir='/tmp')
+            vpath = os.path.join(tmp, 'v')
+            apath = os.path.join(tmp, 'a')
+            out = os.path.join(tmp, 'out.mp4')
+            try:
+                steps['video'] = fetch_to(pick['video'], vpath)
+                if pick['audio']:
+                    steps['audio'] = fetch_to(pick['audio'], apath)
+            except Exception as e:
+                shutil.rmtree(tmp, ignore_errors=True)
                 return json_response(start_response, '502 Bad Gateway',
-                                     {'error': 'ffmpeg ' + str(e)[:140]})
-              tmp = tempfile.mkdtemp(dir='/tmp')
-              vpath = os.path.join(tmp, 'v')
-              apath = os.path.join(tmp, 'a')
-              out = os.path.join(tmp, 'out.mp4')
-              try:
-                  steps['video'] = fetch_to(pick['video'], vpath)
-                  if pick['audio']:
-                      steps['audio'] = fetch_to(pick['audio'], apath)
-              except Exception as e:
-                  shutil.rmtree(tmp, ignore_errors=True)
-                  return json_response(start_response, '502 Bad Gateway',
-                                       {'error': 'fetch ' + type(e).__name__ + ': ' + str(e)[:140],
-                                        'steps': steps})
-              args = [ff, '-hide_banner', '-loglevel', 'error', '-y', '-i', vpath]
-              if pick['audio']:
-                  args += ['-i', apath, '-c', 'copy', '-map', '0:v:0', '-map', '1:a:0']
-              else:
-                  args += ['-c', 'copy']
-              args += ['-movflags', '+faststart', '-f', 'mp4', out]
-              t0 = time.time()
-              try:
-                  p = subprocess.run(args, capture_output=True, timeout=280)
-                  steps['mux'] = {'rc': p.returncode, 'ms': int((time.time() - t0) * 1000),
-                                  'err': (p.stderr or b'')[-260:].decode('utf-8', 'ignore')}
-              except Exception as e:
-                  steps['mux'] = {'exc': type(e).__name__ + ': ' + str(e)[:140]}
-              size = os.path.getsize(out) if os.path.exists(out) else -1
-              if size < 100000:
-                  steps['out_size'] = size
-                  steps['ff_size'] = os.path.getsize(ff) if os.path.exists(ff) else -1
-                  steps['build'] = BUILD
-                  shutil.rmtree(tmp, ignore_errors=True)
-                  return json_response(start_response, '502 Bad Gateway',
-                                       {'error': 'mux failed', 'steps': steps})
-              # بنحرّك الملف الناجح للكاش قبل ما نبدأ نبعت، فالطلب اللي بعده يلاقيه.
-              try:
-                  if size > VCACHE_MAX_FILE:
-                      raise ValueError('too_big_to_cache')
-                  os.makedirs(VCACHE_DIR, exist_ok=True)
-                  cpath = vcache_path(vid, want)
-                  os.replace(out, cpath)
-                  out = cpath
-                  tmp = None
-                  steps['cache'] = 'stored'
-                  vcache_evict()
-              except Exception as e:
-                  steps['cache'] = 'store_failed:' + type(e).__name__
+                                     {'error': 'fetch ' + type(e).__name__ + ': ' + str(e)[:140],
+                                      'steps': steps})
+            args = [ff, '-hide_banner', '-loglevel', 'error', '-y', '-i', vpath]
+            if pick['audio']:
+                args += ['-i', apath, '-c', 'copy', '-map', '0:v:0', '-map', '1:a:0']
+            else:
+                args += ['-c', 'copy']
+            args += ['-movflags', '+faststart', '-f', 'mp4', out]
+            t0 = time.time()
+            try:
+                p = subprocess.run(args, capture_output=True, timeout=280)
+                steps['mux'] = {'rc': p.returncode, 'ms': int((time.time() - t0) * 1000),
+                                'err': (p.stderr or b'')[-260:].decode('utf-8', 'ignore')}
+            except Exception as e:
+                steps['mux'] = {'exc': type(e).__name__ + ': ' + str(e)[:140]}
+            size = os.path.getsize(out) if os.path.exists(out) else -1
+            if size < 100000:
+                steps['out_size'] = size
+                steps['ff_size'] = os.path.getsize(ff) if os.path.exists(ff) else -1
+                steps['build'] = BUILD
+                shutil.rmtree(tmp, ignore_errors=True)
+                return json_response(start_response, '502 Bad Gateway',
+                                     {'error': 'mux failed', 'steps': steps})
+            # بنحرّك الملف الناجح للكاش قبل ما نبدأ نبعت، فالطلب اللي بعده يلاقيه.
+            try:
+                if size > VCACHE_MAX_FILE:
+                    raise ValueError('too_big_to_cache')
+                os.makedirs(VCACHE_DIR, exist_ok=True)
+                cpath = vcache_path(vid, want)
+                os.replace(out, cpath)
+                out = cpath
+                tmp = None
+                steps['cache'] = 'stored'
+                vcache_evict()
+            except Exception as e:
+                steps['cache'] = 'store_failed:' + type(e).__name__
 
         rng = environ.get('HTTP_RANGE') or ''
         start, end, status = 0, size - 1, '200 OK'
