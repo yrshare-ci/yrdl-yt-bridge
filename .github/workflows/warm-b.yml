@@ -1,0 +1,17 @@
+name: keep-warm-b
+
+on:
+  schedule:
+    - cron: '2,7,12,17,22,27,32,37,42,47,52,57 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: second independent pinger for the bridge
+        run: |
+          for i in $(seq 1 8); do
+            curl -sS -m 120 -o /dev/null https://yrdl-yt-bridge.onrender.com/warm || true
+            sleep 35
+          done
