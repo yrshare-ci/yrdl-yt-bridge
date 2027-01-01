@@ -213,7 +213,7 @@ def yt_extract(vid, client=''):
     if client:
         cmd += ['--extractor-args', 'youtube:player_client=' + client]
     cmd.append('https://www.youtube.com/watch?v=' + vid)
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=25, env=env)
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=env)
     if p.returncode != 0:
         raise RuntimeError((p.stderr or 'yt_dlp failed')[-300:])
     info = json.loads(p.stdout)
@@ -295,7 +295,7 @@ def json_response(start_response, status, obj):
     return [body]
 
 
-BUILD = 'v13-fail-fast'
+BUILD = 'v14-blocked-fast'
 
 
 def run(cmd, timeout=120):
@@ -471,7 +471,10 @@ def app(environ, start_response):
                 # «Requested format is not available» يعني يوتيوب رد فعلًا بس
                 # مفيش مسارات. تجربة عميل تاني مش هتغيّر حاجة، وبتخلّي
                 # المستخدم يستنى ٨٠ ثانية على الفاضي.
-                if 'requested format is not available' in last.lower():
+                low = last.lower()
+                if ('requested format is not available' in low
+                        or 'failed to extract any player response' in low
+                        or 'sign in to confirm' in low):
                     break
                 time.sleep(1)
                 continue
