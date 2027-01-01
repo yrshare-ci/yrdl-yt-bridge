@@ -1,0 +1,26 @@
+name: probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: install
+        run: pip install -U yt-dlp
+      - name: version
+        run: yt-dlp --version
+      - name: resolve
+        run: |
+          yt-dlp -J --no-warnings "https://www.youtube.com/watch?v=dQw4w9WgXcQ" > out.json || echo "FAILED rc=$?"
+          python3 - <<'PY'
+          import json
+          try:
+              d = json.load(open('out.json'))
+              print('OK title=', (d.get('title') or '')[:40], 'formats=', len(d.get('formats') or []))
+          except Exception as e:
+              print('NO JSON', e)
+              print(open('out.json').read()[:300] if __import__('os').path.exists('out.json') else 'no file')
+          PY
