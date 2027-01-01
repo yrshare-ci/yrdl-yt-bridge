@@ -213,7 +213,7 @@ def yt_extract(vid, client=''):
     if client:
         cmd += ['--extractor-args', 'youtube:player_client=' + client]
     cmd.append('https://www.youtube.com/watch?v=' + vid)
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=200, env=env)
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=25, env=env)
     if p.returncode != 0:
         raise RuntimeError((p.stderr or 'yt_dlp failed')[-300:])
     info = json.loads(p.stdout)
@@ -295,7 +295,7 @@ def json_response(start_response, status, obj):
     return [body]
 
 
-BUILD = 'v12-1080-client'
+BUILD = 'v13-fail-fast'
 
 
 def run(cmd, timeout=120):
@@ -460,12 +460,20 @@ def app(environ, start_response):
     payload = cache_get(vid, client)
     if payload is None:
         last = ''
+        deadline = time.time() + 45
         for cl in [client] + [c for c in ('tv', 'android_vr', 'mweb') if c != client]:
+            if time.time() > deadline:
+                break
             try:
                 info = yt_extract(vid, cl)
             except Exception as e:
                 last = str(e)[:200]
-                time.sleep(2)
+                # «Requested format is not available» يعني يوتيوب رد فعلًا بس
+                # مفيش مسارات. تجربة عميل تاني مش هتغيّر حاجة، وبتخلّي
+                # المستخدم يستنى ٨٠ ثانية على الفاضي.
+                if 'requested format is not available' in last.lower():
+                    break
+                time.sleep(1)
                 continue
             payload = {'ok': True, 'id': vid, 'title': info.get('title') or '',
                        'duration': num(info.get('duration')), 'formats': yt_formats(info)}
