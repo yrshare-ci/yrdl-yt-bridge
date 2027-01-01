@@ -295,7 +295,7 @@ def json_response(start_response, status, obj):
     return [body]
 
 
-BUILD = 'v14-blocked-fast'
+BUILD = 'v15-one-shot'
 
 
 def run(cmd, timeout=120):
@@ -472,9 +472,12 @@ def app(environ, start_response):
                 # مفيش مسارات. تجربة عميل تاني مش هتغيّر حاجة، وبتخلّي
                 # المستخدم يستنى ٨٠ ثانية على الفاضي.
                 low = last.lower()
+                # أي رد نهائي من يوتيوب (رفض، أو مفيش مسارات، أو المحاولة نفسها
+                # خدت وقتها) معناه إن العميل التاني مش هيفرق. منفضلش نعيد.
                 if ('requested format is not available' in low
                         or 'failed to extract any player response' in low
-                        or 'sign in to confirm' in low):
+                        or 'sign in to confirm' in low
+                        or 'timed out' in low):
                     break
                 time.sleep(1)
                 continue
