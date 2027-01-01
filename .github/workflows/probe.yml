@@ -10,17 +10,13 @@ jobs:
           python-version: '3.12'
       - name: install
         run: pip install -U yt-dlp
-      - name: version
-        run: yt-dlp --version
       - name: resolve
         run: |
-          yt-dlp -J --no-warnings "https://www.youtube.com/watch?v=dQw4w9WgXcQ" > out.json || echo "FAILED rc=$?"
-          python3 - <<'PY'
-          import json
-          try:
-              d = json.load(open('out.json'))
-              print('OK title=', (d.get('title') or '')[:40], 'formats=', len(d.get('formats') or []))
-          except Exception as e:
-              print('NO JSON', e)
-              print(open('out.json').read()[:300] if __import__('os').path.exists('out.json') else 'no file')
-          PY
+          if yt-dlp -J --no-warnings "https://www.youtube.com/watch?v=dQw4w9WgXcQ" > out.json 2> err.txt; then
+            echo "RESULT=GOT_FORMATS"
+            python3 -c "import json;d=json.load(open('out.json'));print('formats',len(d.get('formats') or []))"
+          else
+            echo "RESULT=REFUSED"
+            head -c 300 err.txt
+            exit 1
+          fi
